@@ -12,6 +12,15 @@ def decode_basename(name):
     s=urllib.parse.unquote(name)
     for bad,good in _FS_ILLEGAL_MAP.items(): s=s.replace(bad,good)
     return s
+def namespace_to_path(stem,sep="___"):
+    """Translate a Logseq namespace stem into a path-style stem.
+
+    Logseq encodes namespace hierarchy in the filename with a triple-underscore
+    separator: `knowledge___BullMQ Patterns.md` represents page `knowledge/BullMQ Patterns`.
+    Returns the stem unchanged if no separator is present.
+    """
+    if sep not in stem: return stem
+    return "/".join(p.strip() for p in stem.split(sep) if p.strip())
 def logseq_fs_encode(s):
     """Encode a human-readable page title the way Logseq stores it on disk."""
     for bad,good in _LOGSEQ_FS_ENCODE.items(): s=s.replace(bad,good)
@@ -207,37 +216,63 @@ def maybe_copy_tree(src,out):
     else: 
         shutil.copytree(src,out,dirs_exist_ok=True)
 def build_filename_rename_map(src_root,opts):
-    """Walk src_root and return {old_stem: new_stem} for files that will be renamed.
+    """Walk src_root and return {old_stem: new_stem_or_path} for files that will be renamed.
+
+    The returned map keys are the on-disk filename stems (relative basename, no `.md`),
+    values are either a new stem (same directory) or a `subdir/new_stem` form indicating
+    the file should be moved into a new subdirectory. Later passes (`apply_filename_rewrites`
+    and `rewrite_filename_links`) consume the map to do both the disk move and the content
+    rewrite.
 
     Only populated when the relevant flags are set. Designed to be extended by later
-    features (namespace→folder, etc.) so all filename rewrites funnel through one map.
+    features so all filename rewrites funnel through one map.
     """
     m={}
-    if not getattr(opts,"decode_filenames",False): return m
+    decode=getattr(opts,"decode_filenames",False)
+    ns=getattr(opts,"namespace_to_folders",False)
+    if not (decode or ns): return m
     for root,_,files in os.walk(src_root):
         for fn in files:
             if not fn.lower().endswith(".md"): continue
             stem=fn[:-3]
-            new_stem=decode_basename(stem)
+            new_stem=stem
+            if decode: new_stem=decode_basename(new_stem)
+            if ns: new_stem=namespace_to_path(new_stem)
             if new_stem!=stem: m[stem]=new_stem
     return m
 def rewrite_filename_links(line,rename_map):
     """Rewrite [[X]] and #[[X]] references whose target appears in rename_map.
 
-    Handles both the URL-encoded on-disk stem ("1%3A1 with Kris") and the decoded
-    in-content form ("1:1 with Kris") that Logseq users actually type.
+    Handles the variants a Logseq user may have written:
+      * the on-disk stem with URL encoding (`1%3A1 with Kris`)
+      * the on-disk stem with `___` namespace separator (`knowledge___BullMQ Patterns`)
+      * the decoded in-content form (`1:1 with Kris`)
+      * the Logseq UI's namespace form (`knowledge/BullMQ Patterns`)
+    For namespace links we strip the namespace prefix in the rewrite, matching
+    Obsidian's idiomatic short-link style when "Shortest path when possible" is on.
     """
     if not rename_map: return line
+    # Derive extra lookup forms for the namespace case
+    ns_forms={}
+    for old,new in rename_map.items():
+        if "/" in new and "___" in old:
+            ns_forms[old.replace("___","/")]=new
     def repl(m):
         hashp,target,alias=m.group(1) or "",m.group(2),m.group(3) or ""
         new=rename_map.get(target)
         if new is None:
             encoded=logseq_fs_encode(target)
             if encoded in rename_map: new=rename_map[encoded]
+        if new is None and target in ns_forms: new=ns_forms[target]
         return f"{hashp}[[{new}{alias}]]" if new else m.group(0)
     return re.sub(r"(#?)\[\[([^\[\]|]+?)(\|[^\]]*)?\]\]",repl,line)
 def apply_filename_rewrites(work_root,rename_map,opts):
-    """Rename files on disk according to rename_map. Returns list of (old,new) tuples."""
+    """Rename/move files on disk according to rename_map. Returns (old,new) tuples.
+
+    When the target contains a `/`, the file is moved into a nested subdirectory
+    relative to its current directory. This powers both --decode-filenames
+    (in-place stem change) and --namespace-to-folders (stem -> subdir/stem).
+    """
     renames=[]
     if not rename_map: return renames
     for root,_,files in os.walk(work_root):
@@ -245,13 +280,15 @@ def apply_filename_rewrites(work_root,rename_map,opts):
             if not fn.lower().endswith(".md"): continue
             stem=fn[:-3]
             if stem in rename_map:
-                new_fn=rename_map[stem]+".md"
-                src=os.path.join(root,fn); dst=os.path.join(root,new_fn)
+                new_rel=rename_map[stem]+".md"
+                dst=os.path.join(root,new_rel)
+                src=os.path.join(root,fn)
                 if src==dst: continue
                 if opts.dry_run: renames.append((src,dst))
                 else:
                     if os.path.exists(dst) and os.path.abspath(src)!=os.path.abspath(dst):
                         print(f"WARN: target {dst} already exists, skipping rename of {src}",file=sys.stderr); continue
+                    os.makedirs(os.path.dirname(dst),exist_ok=True)
                     os.rename(src,dst); renames.append((src,dst))
     return renames
 def rename_journals(out_root,opts):
@@ -276,6 +313,7 @@ def main():
     p.add_argument("--status-tags",action="store_true")
     p.add_argument("--strip-properties",action="store_true")
     p.add_argument("--decode-filenames",action="store_true",help="URL-decode Logseq filename stems (e.g. 1%%3A1 with Kris.md -> 1-1 with Kris.md) and rewrite [[...]] / #[[...]] references accordingly.")
+    p.add_argument("--namespace-to-folders",action="store_true",help="Split Logseq namespace stems (e.g. knowledge___BullMQ Patterns.md) into real folder hierarchy (knowledge/BullMQ Patterns.md) and rewrite references.")
     args=p.parse_args()
     src=os.path.abspath(args.src); out=os.path.abspath(args.out) if args.out else None
     maybe_copy_tree(src,out)

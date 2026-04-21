@@ -388,6 +388,64 @@ Some content.
         self.assertIn('--strip-properties', result.stdout)
         self.assertIn('--rename-journals', result.stdout)
         self.assertIn('--decode-filenames', result.stdout)
+        self.assertIn('--namespace-to-folders', result.stdout)
+
+    def test_namespace_to_folders_splits_into_subdirs(self):
+        """`knowledge___BullMQ Patterns.md` becomes `pages/knowledge/BullMQ Patterns.md`
+        and wikilinks using either the `___` on-disk form or the `knowledge/BullMQ Patterns`
+        UI form are rewritten to the short `[[BullMQ Patterns]]` form.
+        """
+        self.create_test_file('pages/knowledge___BullMQ Patterns.md', '- queue patterns\n')
+        journal = (
+            '- see [[knowledge___BullMQ Patterns]] for the setup\n'
+            '- also [[knowledge/BullMQ Patterns]] is the UI-form reference\n'
+            '- tagged: #[[knowledge/BullMQ Patterns]]\n'
+        )
+        self.create_test_file('journals/2026_04_17.md', journal)
+
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', os.path.join(self.test_dir, 'output'),
+            '--namespace-to-folders',
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        out = os.path.join(self.test_dir, 'output')
+        # File moved into a nested folder
+        self.assertTrue(os.path.exists(os.path.join(out, 'pages', 'knowledge', 'BullMQ Patterns.md')),
+                        f"expected nested file; pages has {os.listdir(os.path.join(out,'pages'))}")
+        # Original flat file gone
+        self.assertFalse(os.path.exists(os.path.join(out, 'pages', 'knowledge___BullMQ Patterns.md')))
+
+        with open(os.path.join(out, 'journals', '2026_04_17.md'), 'r', encoding='utf-8') as f:
+            body = f.read()
+        # All three reference forms collapse to the path form
+        self.assertIn('[[knowledge/BullMQ Patterns]] for the setup', body)
+        self.assertNotIn('[[knowledge___BullMQ Patterns]]', body)
+
+    def test_namespace_to_folders_disabled_by_default(self):
+        self.create_test_file('pages/knowledge___X.md', '- x\n')
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', os.path.join(self.test_dir, 'output'),
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        # Flag off -> file stays flat with triple-underscore
+        self.assertTrue(os.path.exists(os.path.join(self.test_dir, 'output', 'pages', 'knowledge___X.md')))
+
+    def test_namespace_and_decode_filenames_compose(self):
+        """Both flags together handle a single file with both concerns at once."""
+        # Hypothetical file: Logseq would emit `knowledge___1%3A1 notes.md` for page
+        # `knowledge/1:1 notes`. Rare but possible.
+        self.create_test_file('pages/knowledge___1%3A1 notes.md', '- meeting notes\n')
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', os.path.join(self.test_dir, 'output'),
+            '--decode-filenames',
+            '--namespace-to-folders',
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.test_dir, 'output', 'pages', 'knowledge', '1-1 notes.md')))
 
     def test_decode_filenames_renames_url_encoded_stems(self):
         """Files named with Logseq URL-encoding (e.g. 1%3A1 with Kris.md) are renamed
