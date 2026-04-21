@@ -1,5 +1,21 @@
-import os,re,shutil,argparse,sys,yaml,unicodedata
+import os,re,shutil,argparse,sys,yaml,unicodedata,urllib.parse
 from datetime import datetime
+
+# Logseq URL-encodes certain chars in page filenames on disk (e.g. ":" → "%3A")
+# but keeps the decoded form in content links (e.g. [[1:1 with Kris]] → 1%3A1 with Kris.md).
+# When decoding for the Obsidian layout we also sanitize chars that are illegal or awkward
+# on macOS/Windows/cloud sync (: / ? * | < > ").
+_LOGSEQ_FS_ENCODE = {":":"%3A","/":"%2F","?":"%3F","*":"%2A","|":"%7C","<":"%3C",">":"%3E",'"':"%22"}
+_FS_ILLEGAL_MAP = {":":"-","/":"-","\\":"-","?":"","*":"","|":"-","<":"",">":"",'"':""}
+def decode_basename(name):
+    """URL-decode a Logseq filename stem and sanitize filesystem-illegal chars."""
+    s=urllib.parse.unquote(name)
+    for bad,good in _FS_ILLEGAL_MAP.items(): s=s.replace(bad,good)
+    return s
+def logseq_fs_encode(s):
+    """Encode a human-readable page title the way Logseq stores it on disk."""
+    for bad,good in _LOGSEQ_FS_ENCODE.items(): s=s.replace(bad,good)
+    return s
 def slug(s): s=unicodedata.normalize("NFKD",s).encode("ascii","ignore").decode("ascii"); s=re.sub(r"[\s_]+","-",s.strip()); s=re.sub(r"[^a-zA-Z0-9\/\-]","",s); s=re.sub(r"-+","-",s).strip("-"); return s.lower()
 def parse_frontmatter(text):
     if text.startswith('---\n'):
@@ -42,7 +58,7 @@ def md_path_title(root,fp):
 def hyphen_date_name(name):
     m=re.match(r"^([0-9]{4})[_\-]([0-9]{2})[_\-]([0-9]{2})$",name);
     return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else None
-def convert_file(src_root,out_root,fp,opts,uuid_to_file,anchor_targets):
+def convert_file(src_root,out_root,fp,opts,uuid_to_file,anchor_targets,rename_map=None):
     with open(fp,"r",encoding="utf-8") as f: text=f.read()
     meta,body=parse_frontmatter(text)
     lines=body.splitlines()
@@ -93,6 +109,12 @@ def convert_file(src_root,out_root,fp,opts,uuid_to_file,anchor_targets):
                     iso=to_iso_date(bp[key])
                     if iso and re.search(r"\[\s.\]",lines[i]):
                         if f"{icon} " not in lines[i]: lines[i]=lines[i].rstrip()+f" {icon} {iso}"
+    # rewrite wikilinks whose target was renamed (decode-filenames etc.) BEFORE the hashtag-slug pass
+    if rename_map:
+        for i in range(len(lines)):
+            code=is_code_fence(lines[i],code)
+            if code: continue
+            lines[i]=rewrite_filename_links(lines[i],rename_map)
     # convert #[[Tag With Spaces]] → #tag-with-spaces ; [[YYYY_MM_DD]] → [[YYYY-MM-DD]]
     for i in range(len(lines)):
         code=is_code_fence(lines[i],code)
@@ -184,6 +206,54 @@ def maybe_copy_tree(src,out):
                     shutil.copy2(src_file, out_file)
     else: 
         shutil.copytree(src,out,dirs_exist_ok=True)
+def build_filename_rename_map(src_root,opts):
+    """Walk src_root and return {old_stem: new_stem} for files that will be renamed.
+
+    Only populated when the relevant flags are set. Designed to be extended by later
+    features (namespace→folder, etc.) so all filename rewrites funnel through one map.
+    """
+    m={}
+    if not getattr(opts,"decode_filenames",False): return m
+    for root,_,files in os.walk(src_root):
+        for fn in files:
+            if not fn.lower().endswith(".md"): continue
+            stem=fn[:-3]
+            new_stem=decode_basename(stem)
+            if new_stem!=stem: m[stem]=new_stem
+    return m
+def rewrite_filename_links(line,rename_map):
+    """Rewrite [[X]] and #[[X]] references whose target appears in rename_map.
+
+    Handles both the URL-encoded on-disk stem ("1%3A1 with Kris") and the decoded
+    in-content form ("1:1 with Kris") that Logseq users actually type.
+    """
+    if not rename_map: return line
+    def repl(m):
+        hashp,target,alias=m.group(1) or "",m.group(2),m.group(3) or ""
+        new=rename_map.get(target)
+        if new is None:
+            encoded=logseq_fs_encode(target)
+            if encoded in rename_map: new=rename_map[encoded]
+        return f"{hashp}[[{new}{alias}]]" if new else m.group(0)
+    return re.sub(r"(#?)\[\[([^\[\]|]+?)(\|[^\]]*)?\]\]",repl,line)
+def apply_filename_rewrites(work_root,rename_map,opts):
+    """Rename files on disk according to rename_map. Returns list of (old,new) tuples."""
+    renames=[]
+    if not rename_map: return renames
+    for root,_,files in os.walk(work_root):
+        for fn in files:
+            if not fn.lower().endswith(".md"): continue
+            stem=fn[:-3]
+            if stem in rename_map:
+                new_fn=rename_map[stem]+".md"
+                src=os.path.join(root,fn); dst=os.path.join(root,new_fn)
+                if src==dst: continue
+                if opts.dry_run: renames.append((src,dst))
+                else:
+                    if os.path.exists(dst) and os.path.abspath(src)!=os.path.abspath(dst):
+                        print(f"WARN: target {dst} already exists, skipping rename of {src}",file=sys.stderr); continue
+                    os.rename(src,dst); renames.append((src,dst))
+    return renames
 def rename_journals(out_root,opts):
     if not opts.rename_journals: return []
     renames=[]
@@ -205,10 +275,12 @@ def main():
     p.add_argument("--frontmatter",action="store_true")
     p.add_argument("--status-tags",action="store_true")
     p.add_argument("--strip-properties",action="store_true")
+    p.add_argument("--decode-filenames",action="store_true",help="URL-decode Logseq filename stems (e.g. 1%%3A1 with Kris.md -> 1-1 with Kris.md) and rewrite [[...]] / #[[...]] references accordingly.")
     args=p.parse_args()
     src=os.path.abspath(args.src); out=os.path.abspath(args.out) if args.out else None
     maybe_copy_tree(src,out)
     work_root=out or src
+    rename_map=build_filename_rename_map(work_root,args)
     uuid_to_file=build_uuid_index(work_root)
     anchor_targets={}
     changed=0; total=0
@@ -216,10 +288,12 @@ def main():
         for fn in files:
             if not fn.lower().endswith(".md"): continue
             fp=os.path.join(root,fn)
-            res=convert_file(work_root,work_root,fp,args,uuid_to_file,anchor_targets)
+            res=convert_file(work_root,work_root,fp,args,uuid_to_file,anchor_targets,rename_map=rename_map)
             total+=1; changed+=1 if res["changed"] else 0
+    file_renames=apply_filename_rewrites(work_root,rename_map,args)
     renames=rename_journals(work_root,args)
-    print(f"Processed {total} files; changed {changed}. Renamed {len(renames)} journals.")
+    print(f"Processed {total} files; changed {changed}. Renamed {len(file_renames)} filenames, {len(renames)} journals.")
     if args.dry_run:
-        for s,d in renames: print(f"RENAME: {s} -> {d}")
+        for s,d in file_renames: print(f"RENAME (decode): {s} -> {d}")
+        for s,d in renames: print(f"RENAME (journal): {s} -> {d}")
 if __name__=="__main__": main()
