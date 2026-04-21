@@ -390,6 +390,65 @@ Some content.
         self.assertIn('--decode-filenames', result.stdout)
         self.assertIn('--namespace-to-folders', result.stdout)
         self.assertIn('--convert-natural-dates', result.stdout)
+        self.assertIn('--hashtag-pagerefs', result.stdout)
+
+    def test_hashtag_pagerefs_default_slug_matches_legacy(self):
+        """Default mode preserves the original pre-flag behavior for back-compat."""
+        self.create_test_file('journals/2026_04_17.md', '- on #[[Smart Pricing]] today\n')
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', os.path.join(self.test_dir, 'output'),
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        with open(os.path.join(self.test_dir, 'output', 'journals', '2026_04_17.md'), 'r', encoding='utf-8') as f:
+            out = f.read()
+        self.assertIn('#smart-pricing', out)
+        self.assertNotIn('#[[Smart Pricing]]', out)
+
+    def test_hashtag_pagerefs_wikilink_mode(self):
+        """wikilink mode converts #[[Page]] to [[Page]] so the tag's destination
+        is the same-named page, preserving backlinks."""
+        self.create_test_file('pages/Smart Pricing.md', '- details\n')
+        self.create_test_file('journals/2026_04_17.md',
+                              '- worked on #[[Smart Pricing]] and #[[Pi / Tooling]]\n')
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', os.path.join(self.test_dir, 'output'),
+            '--hashtag-pagerefs=wikilink',
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        with open(os.path.join(self.test_dir, 'output', 'journals', '2026_04_17.md'), 'r', encoding='utf-8') as f:
+            out = f.read()
+        self.assertIn('[[Smart Pricing]]', out)
+        self.assertIn('[[Pi / Tooling]]', out)
+        self.assertNotIn('#[[Smart Pricing]]', out)
+        self.assertNotIn('#smart-pricing', out)
+
+    def test_hashtag_pagerefs_literal_mode(self):
+        """literal mode keeps #[[Page Name]] verbatim for Obsidian 1.4+ spaces-in-tags."""
+        self.create_test_file('journals/2026_04_17.md', '- tagged #[[Smart Pricing]]\n')
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', os.path.join(self.test_dir, 'output'),
+            '--hashtag-pagerefs=literal',
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        with open(os.path.join(self.test_dir, 'output', 'journals', '2026_04_17.md'), 'r', encoding='utf-8') as f:
+            out = f.read()
+        self.assertIn('#[[Smart Pricing]]', out)
+
+    def test_hashtag_pagerefs_slug_no_spaces_mode(self):
+        """slug-no-spaces keeps capitalization, replaces spaces/underscores with hyphens."""
+        self.create_test_file('journals/2026_04_17.md', '- on #[[Smart Pricing]]\n')
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', os.path.join(self.test_dir, 'output'),
+            '--hashtag-pagerefs=slug-no-spaces',
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        with open(os.path.join(self.test_dir, 'output', 'journals', '2026_04_17.md'), 'r', encoding='utf-8') as f:
+            out = f.read()
+        self.assertIn('#Smart-Pricing', out)
 
     def test_convert_natural_dates_rewrites_wikilinks(self):
         """`[[Oct 7th, 2025]]` -> `[[2025-10-07]]`. Covers short+long month names,

@@ -133,18 +133,28 @@ def convert_file(src_root,out_root,fp,opts,uuid_to_file,anchor_targets,rename_ma
             code=is_code_fence(lines[i],code)
             if code: continue
             lines[i]=rewrite_filename_links(lines[i],rename_map)
-    # convert #[[Tag With Spaces]] → #tag-with-spaces ; [[YYYY_MM_DD]] → [[YYYY-MM-DD]]
+    # convert #[[Tag With Spaces]] per --hashtag-pagerefs mode ; [[YYYY_MM_DD]] → [[YYYY-MM-DD]]
     # plus optionally: Logseq's natural-language dates  [[Oct 7th, 2025]] → [[2025-10-07]]
     convert_natural=getattr(opts,"convert_natural_dates",False)
+    hashtag_mode=getattr(opts,"hashtag_pagerefs","slug")
     def repl_natural(m):
         inner=m.group(1)
         iso=to_iso_date(inner)
         return f"[[{iso}]]" if iso else m.group(0)
+    def repl_hashtag(m):
+        inner=m.group(1)
+        if hashtag_mode=="wikilink": return f"[[{inner}]]"
+        if hashtag_mode=="literal": return m.group(0)  # keep #[[...]] verbatim
+        if hashtag_mode=="slug-no-spaces":
+            # Keep capitalization, swap spaces/underscores for hyphens (non-lossy)
+            s=re.sub(r"[\s_]+","-",inner.strip())
+            return "#"+re.sub(r"-+","-",s).strip("-")
+        # default: slug (legacy behavior)
+        return "#"+slug(inner)
     for i in range(len(lines)):
         code=is_code_fence(lines[i],code)
         if code: continue
-        def repl_tag(m): return "#"+slug(m.group(1))
-        lines[i]=re.sub(r"#\[\[([^\]]+)\]\]",repl_tag,lines[i])
+        lines[i]=re.sub(r"#\[\[([^\]]+)\]\]",repl_hashtag,lines[i])
         lines[i]=re.sub(r"\[\[([0-9]{4})_([0-9]{2})_([0-9]{2})\]\]",r"[[\1-\2-\3]]",lines[i])
         if convert_natural:
             lines[i]=re.sub(r"\[\[([A-Za-z]+ [0-9]{1,2}(?:st|nd|rd|th)?, [0-9]{4})\]\]",repl_natural,lines[i])
@@ -332,6 +342,7 @@ def main():
     p.add_argument("--decode-filenames",action="store_true",help="URL-decode Logseq filename stems (e.g. 1%%3A1 with Kris.md -> 1-1 with Kris.md) and rewrite [[...]] / #[[...]] references accordingly.")
     p.add_argument("--namespace-to-folders",action="store_true",help="Split Logseq namespace stems (e.g. knowledge___BullMQ Patterns.md) into real folder hierarchy (knowledge/BullMQ Patterns.md) and rewrite references.")
     p.add_argument("--convert-natural-dates",action="store_true",help="Rewrite Logseq's natural-language date links ([[Oct 7th, 2025]], [[November 21st, 2025]]) to ISO [[YYYY-MM-DD]]. Pairs with --rename-journals so the references resolve in Obsidian.")
+    p.add_argument("--hashtag-pagerefs",choices=["slug","wikilink","literal","slug-no-spaces"],default="slug",help="How to convert #[[Page Name]] references. slug (default, legacy): #page-name - lossy, disconnects from the page. wikilink: [[Page Name]] - rewrites to a plain wikilink, preserves page linkage. literal: keep #[[Page Name]] verbatim (Obsidian 1.4+ supports this). slug-no-spaces: #Page-Name keeping capitalization.")
     args=p.parse_args()
     src=os.path.abspath(args.src); out=os.path.abspath(args.out) if args.out else None
     maybe_copy_tree(src,out)
