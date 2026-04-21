@@ -391,6 +391,66 @@ Some content.
         self.assertIn('--namespace-to-folders', result.stdout)
         self.assertIn('--convert-natural-dates', result.stdout)
         self.assertIn('--hashtag-pagerefs', result.stdout)
+        self.assertIn('--assets-dir', result.stdout)
+        self.assertIn('--archive-whiteboards', result.stdout)
+
+    def test_assets_dir_moves_and_rewrites_refs(self):
+        """--assets-dir=attachments moves assets/ -> attachments/ and rewrites
+        `![...](../assets/X)` in content."""
+        os.makedirs(os.path.join(self.test_dir, 'assets'))
+        with open(os.path.join(self.test_dir, 'assets', 'img.png'), 'wb') as f:
+            f.write(b'\x89PNG\r\n')  # PNG magic bytes, enough for a file to exist
+        self.create_test_file('journals/2026_04_17.md',
+                              '- meeting notes\n- ![screenshot](../assets/img.png)\n')
+
+        out = os.path.join(self.test_dir, 'output')
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', out,
+            '--assets-dir=attachments',
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        # File moved
+        self.assertTrue(os.path.exists(os.path.join(out, 'attachments', 'img.png')))
+        self.assertFalse(os.path.isdir(os.path.join(out, 'assets')) and
+                         os.listdir(os.path.join(out, 'assets')))
+        # Content rewritten
+        with open(os.path.join(out, 'journals', '2026_04_17.md'), 'r', encoding='utf-8') as f:
+            body = f.read()
+        self.assertIn('attachments/img.png', body)
+        self.assertNotIn('../assets/', body)
+
+    def test_assets_dir_disabled_by_default(self):
+        os.makedirs(os.path.join(self.test_dir, 'assets'))
+        with open(os.path.join(self.test_dir, 'assets', 'img.png'), 'wb') as f:
+            f.write(b'\x89PNG\r\n')
+        self.create_test_file('journals/2026_04_17.md', '- ![s](../assets/img.png)\n')
+
+        out = os.path.join(self.test_dir, 'output')
+        result = self.run_script(['--src', self.test_dir, '--out', out])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        self.assertTrue(os.path.exists(os.path.join(out, 'assets', 'img.png')))
+        with open(os.path.join(out, 'journals', '2026_04_17.md'), 'r', encoding='utf-8') as f:
+            self.assertIn('../assets/img.png', f.read())
+
+    def test_archive_whiteboards_moves_edn(self):
+        os.makedirs(os.path.join(self.test_dir, 'whiteboards'))
+        with open(os.path.join(self.test_dir, 'whiteboards', 'board.edn'), 'w') as f:
+            f.write('{:shapes []}')
+
+        out = os.path.join(self.test_dir, 'output')
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', out,
+            '--archive-whiteboards',
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        self.assertTrue(os.path.exists(os.path.join(out, '_archive', 'whiteboards', 'board.edn')))
+        wb_dir = os.path.join(out, 'whiteboards')
+        self.assertTrue(not os.path.isdir(wb_dir) or not os.listdir(wb_dir))
 
     def test_hashtag_pagerefs_default_slug_matches_legacy(self):
         """Default mode preserves the original pre-flag behavior for back-compat."""
