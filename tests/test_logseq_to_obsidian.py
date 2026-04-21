@@ -393,6 +393,64 @@ Some content.
         self.assertIn('--hashtag-pagerefs', result.stdout)
         self.assertIn('--assets-dir', result.stdout)
         self.assertIn('--archive-whiteboards', result.stdout)
+        self.assertIn('--write-report', result.stdout)
+
+    def test_write_report_lists_unconvertibles(self):
+        """--write-report emits MIGRATION-REPORT.md in the output dir and flags any
+        `{{query}}`, `{{embed}}`, `{{renderer}}` occurrences."""
+        self.create_test_file('pages/Growth Goals.md',
+                              '- current goals\n- {{query (task DONE)}}\n')
+        self.create_test_file('pages/Dashboard.md',
+                              '- {{embed [[Smart Pricing]]}}\n- {{renderer :pomodoro, 25}}\n')
+        self.create_test_file('pages/Plain.md', '- nothing unusual\n')
+
+        out = os.path.join(self.test_dir, 'output')
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', out,
+            '--write-report',
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        report = os.path.join(out, 'MIGRATION-REPORT.md')
+        self.assertTrue(os.path.exists(report), "MIGRATION-REPORT.md was not created")
+        with open(report, 'r', encoding='utf-8') as f:
+            body = f.read()
+        self.assertIn('# Logseq → Obsidian Migration Report', body)
+        self.assertIn('## Flags used', body)
+        self.assertIn('files_processed', body)
+        self.assertIn('## Manual follow-up', body)
+        # Each of the 3 patterns should be listed
+        self.assertIn('`{{query}}`', body)
+        self.assertIn('`{{embed}}`', body)
+        self.assertIn('`{{renderer}}`', body)
+        # Specific lines should be referenced by filename+line
+        self.assertIn('pages/Growth Goals.md:2', body)
+
+    def test_write_report_disabled_by_default(self):
+        self.create_test_file('pages/X.md', '- x\n')
+        out = os.path.join(self.test_dir, 'output')
+        result = self.run_script(['--src', self.test_dir, '--out', out])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(out, 'MIGRATION-REPORT.md')))
+
+    def test_write_report_skipped_on_dry_run(self):
+        """Dry-run must not write anything into the output dir, including the report."""
+        self.create_test_file('pages/X.md', '- {{query (task DONE)}}\n')
+        out = os.path.join(self.test_dir, 'output')
+        result = self.run_script(['--src', self.test_dir, '--out', out, '--write-report', '--dry-run'])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertFalse(os.path.exists(os.path.join(out, 'MIGRATION-REPORT.md')))
+
+    def test_write_report_clean_graph(self):
+        """Graph with no Logseq-only features produces a 'nothing to clean up' report."""
+        self.create_test_file('pages/X.md', '- ordinary content\n')
+        out = os.path.join(self.test_dir, 'output')
+        result = self.run_script(['--src', self.test_dir, '--out', out, '--write-report'])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        with open(os.path.join(out, 'MIGRATION-REPORT.md'), 'r', encoding='utf-8') as f:
+            body = f.read()
+        self.assertIn('Nothing to clean up', body)
 
     def test_assets_dir_moves_and_rewrites_refs(self):
         """--assets-dir=attachments moves assets/ -> attachments/ and rewrites

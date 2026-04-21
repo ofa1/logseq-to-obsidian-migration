@@ -1,5 +1,5 @@
 import os,re,shutil,argparse,sys,yaml,unicodedata,urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 
 # Logseq URL-encodes certain chars in page filenames on disk (e.g. ":" → "%3A")
 # but keeps the decoded form in content links (e.g. [[1:1 with Kris]] → 1%3A1 with Kris.md).
@@ -283,6 +283,81 @@ def archive_whiteboards(work_root,opts):
         if not os.listdir(src_wb): os.rmdir(src_wb)
     except OSError: pass
     return dst_wb
+# Patterns we can't auto-convert; surface them in MIGRATION-REPORT.md so the user knows
+# what needs manual follow-up.
+_UNCONVERTIBLE_PATTERNS = [
+    ("query",re.compile(r"\{\{query\s")),
+    ("embed",re.compile(r"\{\{embed\s")),
+    ("renderer",re.compile(r"\{\{renderer\s")),
+]
+def scan_unconvertible(work_root):
+    """Walk markdown files and record lines containing Logseq features Obsidian can't render.
+
+    Returns {pattern_name: [(relpath, line_number, raw_line)]}.
+    """
+    found={name:[] for name,_ in _UNCONVERTIBLE_PATTERNS}
+    for root,_,files in os.walk(work_root):
+        for fn in files:
+            if not fn.lower().endswith(".md"): continue
+            fp=os.path.join(root,fn)
+            rel=os.path.relpath(fp,work_root)
+            try:
+                with open(fp,"r",encoding="utf-8") as f: lines=f.readlines()
+            except OSError: continue
+            for i,line in enumerate(lines,1):
+                for name,pat in _UNCONVERTIBLE_PATTERNS:
+                    if pat.search(line): found[name].append((rel,i,line.rstrip()))
+    return found
+def write_migration_report(work_root,opts,stats):
+    """Write a human-readable MIGRATION-REPORT.md describing the run.
+
+    Lists the flags used, file/journal/asset counts, and any Logseq-only features
+    (queries, embeds, renderers) that the user needs to handle by hand.
+    Skipped entirely on dry-run so we don't touch the output directory.
+    """
+    if not getattr(opts,"write_report",False): return None
+    if opts.dry_run: return None
+    report_path=os.path.join(work_root,"MIGRATION-REPORT.md")
+    unconvertible=scan_unconvertible(work_root)
+    ts=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+    lines=[
+        "# Logseq → Obsidian Migration Report",
+        "",
+        f"Generated at {ts} by `logseq_to_obsidian.py`.",
+        "",
+        "## Flags used",
+        "",
+        "```",
+    ]
+    for attr in ("rename_journals","frontmatter","status_tags","strip_properties",
+                 "decode_filenames","namespace_to_folders","convert_natural_dates",
+                 "hashtag_pagerefs","assets_dir","archive_whiteboards"):
+        lines.append(f"  --{attr.replace('_','-')} = {getattr(opts,attr,None)!r}")
+    lines.append("```")
+    lines.append("")
+    lines.append("## Summary")
+    lines.append("")
+    for k,v in stats.items(): lines.append(f"- **{k}**: {v}")
+    lines.append("")
+    lines.append("## Manual follow-up")
+    lines.append("")
+    total=sum(len(v) for v in unconvertible.values())
+    if total==0:
+        lines.append("No Logseq-only features detected. Nothing to clean up.")
+    else:
+        lines.append(f"Found **{total}** occurrence(s) of Logseq features that Obsidian does not render.")
+        lines.append("Review each one and replace with a Dataview query, a static list, or a comment.")
+        lines.append("")
+        for name,hits in unconvertible.items():
+            if not hits: continue
+            lines.append(f"### `{{{{{name}}}}}`  ({len(hits)} occurrence(s))")
+            lines.append("")
+            for rel,ln,raw in hits[:50]:
+                lines.append(f"- `{rel}:{ln}` — {raw}")
+            if len(hits)>50: lines.append(f"- … and {len(hits)-50} more")
+            lines.append("")
+    with open(report_path,"w",encoding="utf-8") as f: f.write("\n".join(lines)+"\n")
+    return report_path
 def maybe_copy_tree(src,out):
     if not out: return
     if os.path.abspath(src)==os.path.abspath(out): return
@@ -402,6 +477,7 @@ def main():
     p.add_argument("--hashtag-pagerefs",choices=["slug","wikilink","literal","slug-no-spaces"],default="slug",help="How to convert #[[Page Name]] references. slug (default, legacy): #page-name - lossy, disconnects from the page. wikilink: [[Page Name]] - rewrites to a plain wikilink, preserves page linkage. literal: keep #[[Page Name]] verbatim (Obsidian 1.4+ supports this). slug-no-spaces: #Page-Name keeping capitalization.")
     p.add_argument("--assets-dir",default=None,help="Move `assets/` to this subdirectory name (e.g. `attachments`) and rewrite `../assets/X` references in content. Leave unset to keep Logseq's `assets/` layout.")
     p.add_argument("--archive-whiteboards",action="store_true",help="Move `whiteboards/` (Logseq's .edn files) under `_archive/whiteboards/` so Obsidian doesn't try to render them.")
+    p.add_argument("--write-report",action="store_true",help="Write MIGRATION-REPORT.md in the output directory summarizing flags used, counts, and any Logseq-only features ({{query}}, {{embed}}, {{renderer}}) that need manual follow-up.")
     args=p.parse_args()
     src=os.path.abspath(args.src); out=os.path.abspath(args.out) if args.out else None
     maybe_copy_tree(src,out)
@@ -420,9 +496,19 @@ def main():
     renames=rename_journals(work_root,args)
     assets_moved=relocate_assets(work_root,args)
     wb_archived=archive_whiteboards(work_root,args)
+    stats={
+        "files_processed":total,
+        "files_changed":changed,
+        "filenames_renamed":len(file_renames),
+        "journals_renamed":len(renames),
+        "assets_moved_to":assets_moved,
+        "whiteboards_archived_to":wb_archived,
+    }
+    report_path=write_migration_report(work_root,args,stats)
     print(f"Processed {total} files; changed {changed}. Renamed {len(file_renames)} filenames, {len(renames)} journals.")
     if assets_moved: print(f"Moved assets/ -> {assets_moved}/")
     if wb_archived: print(f"Archived whiteboards -> {wb_archived}")
+    if report_path: print(f"Wrote report: {report_path}")
     if args.dry_run:
         for s,d in file_renames: print(f"RENAME (decode): {s} -> {d}")
         for s,d in renames: print(f"RENAME (journal): {s} -> {d}")
