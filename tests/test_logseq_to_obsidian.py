@@ -387,7 +387,114 @@ Some content.
         self.assertIn('--status-tags', result.stdout)
         self.assertIn('--strip-properties', result.stdout)
         self.assertIn('--rename-journals', result.stdout)
-    
+        self.assertIn('--decode-filenames', result.stdout)
+
+    def test_decode_filenames_renames_url_encoded_stems(self):
+        """Files named with Logseq URL-encoding (e.g. 1%3A1 with Kris.md) are renamed
+        to a human-readable, filesystem-safe form, and [[...]] / #[[...]] references
+        pointing at the old name (either encoded or decoded) are rewritten."""
+        # Logseq stores page "1:1 with Kris" on disk as "1%3A1 with Kris.md" but the
+        # content still says [[1:1 with Kris]].
+        self.create_test_file('pages/1%3A1 with Kris.md', '- notes about meeting\n')
+        # A journal that references the page in both forms people actually write.
+        journal = (
+            '- [[1:1 with Kris]] went well\n'
+            '- follow up from [[1%3A1 with Kris]]\n'
+            '- also a #[[1:1 with Kris]] mention\n'
+        )
+        self.create_test_file('journals/2026_04_17.md', journal)
+
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', os.path.join(self.test_dir, 'output'),
+            '--decode-filenames',
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        out = os.path.join(self.test_dir, 'output')
+        # Renamed file should exist in the decoded form
+        self.assertTrue(os.path.exists(os.path.join(out, 'pages', '1-1 with Kris.md')),
+                        f"renamed file missing; got {os.listdir(os.path.join(out,'pages'))}")
+        # And the encoded original should not linger
+        self.assertFalse(os.path.exists(os.path.join(out, 'pages', '1%3A1 with Kris.md')))
+
+        # Journal references should be rewritten in both the decoded and encoded forms
+        with open(os.path.join(out, 'journals', '2026_04_17.md'), 'r', encoding='utf-8') as f:
+            body = f.read()
+        self.assertIn('[[1-1 with Kris]]', body)
+        self.assertNotIn('[[1:1 with Kris]]', body)
+        self.assertNotIn('[[1%3A1 with Kris]]', body)
+        # The hashtag-wikilink form should rewrite too (we leave it to the hashtag pass
+        # downstream to slugify, but the target stem must be the new one)
+        self.assertIn('1-1 with Kris', body)
+
+    def test_decode_filenames_dry_run_reports_without_writing(self):
+        """--decode-filenames with --dry-run should report the rename but not touch files."""
+        self.create_test_file('pages/1%3A1 with Scott.md', '- notes\n')
+        out_dir = os.path.join(self.test_dir, 'output')
+
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', out_dir,
+            '--decode-filenames',
+            '--dry-run',
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn('RENAME (decode):', result.stdout)
+        self.assertIn('1-1 with Scott', result.stdout)
+        # Dry-run still copies the tree (current maybe_copy_tree behavior), but MUST NOT
+        # rename the file on disk. The encoded name must still be there.
+        self.assertTrue(os.path.exists(os.path.join(out_dir, 'pages', '1%3A1 with Scott.md')))
+        self.assertFalse(os.path.exists(os.path.join(out_dir, 'pages', '1-1 with Scott.md')))
+
+    def test_decode_filenames_disabled_by_default(self):
+        """Without --decode-filenames, URL-encoded stems are preserved (backwards compat)."""
+        self.create_test_file('pages/1%3A1 with Kris.md', '- notes\n')
+        self.create_test_file('journals/2026_04_17.md', '- [[1:1 with Kris]]\n')
+
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', os.path.join(self.test_dir, 'output'),
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        out = os.path.join(self.test_dir, 'output')
+        self.assertTrue(os.path.exists(os.path.join(out, 'pages', '1%3A1 with Kris.md')))
+        with open(os.path.join(out, 'journals', '2026_04_17.md'), 'r', encoding='utf-8') as f:
+            body = f.read()
+        # Content is untouched when the flag is off.
+        self.assertIn('[[1:1 with Kris]]', body)
+
+    def test_decode_filenames_preserves_code_fences(self):
+        """Rewrites inside fenced code blocks are skipped.
+
+        Uses a top-level ``` fence (not a bullet-nested one) because upstream's
+        is_code_fence regex only recognizes whitespace-prefixed fences.
+        """
+        self.create_test_file('pages/1%3A1 with Kris.md', '- notes\n')
+        body = (
+            '- [[1:1 with Kris]] at top level\n'
+            '\n'
+            '```\n'
+            'raw markdown: [[1:1 with Kris]] should stay literal\n'
+            '```\n'
+        )
+        self.create_test_file('journals/2026_04_17.md', body)
+
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', os.path.join(self.test_dir, 'output'),
+            '--decode-filenames',
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        with open(os.path.join(self.test_dir, 'output', 'journals', '2026_04_17.md'), 'r', encoding='utf-8') as f:
+            out = f.read()
+        # Top-level link rewritten...
+        self.assertIn('[[1-1 with Kris]] at top level', out)
+        # ...but the one inside the fenced block stays verbatim.
+        self.assertIn('raw markdown: [[1:1 with Kris]] should stay literal', out)
+
     def test_missing_source_directory(self):
         """Test handling of missing source directory"""
         result = self.run_script([
