@@ -389,6 +389,69 @@ Some content.
         self.assertIn('--rename-journals', result.stdout)
         self.assertIn('--decode-filenames', result.stdout)
         self.assertIn('--namespace-to-folders', result.stdout)
+        self.assertIn('--convert-natural-dates', result.stdout)
+
+    def test_convert_natural_dates_rewrites_wikilinks(self):
+        """`[[Oct 7th, 2025]]` -> `[[2025-10-07]]`. Covers short+long month names,
+        all four ordinal suffixes, and single- vs two-digit days."""
+        body = (
+            '- met on [[Oct 7th, 2025]]\n'
+            '- follow-up [[November 21st, 2025]]\n'
+            '- weekly [[Dec 1st, 2025]]\n'
+            '- mid-month [[Nov 13th, 2025]]\n'
+            '- no-ordinal form [[Oct 7, 2025]]\n'
+        )
+        self.create_test_file('journals/2026_04_17.md', body)
+
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', os.path.join(self.test_dir, 'output'),
+            '--convert-natural-dates',
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+        with open(os.path.join(self.test_dir, 'output', 'journals', '2026_04_17.md'), 'r', encoding='utf-8') as f:
+            out = f.read()
+        self.assertIn('[[2025-10-07]]', out)
+        self.assertIn('[[2025-11-21]]', out)
+        self.assertIn('[[2025-12-01]]', out)
+        self.assertIn('[[2025-11-13]]', out)
+        # No natural-date form should remain
+        for bad in ('Oct 7th', 'November 21st', 'Dec 1st', 'Nov 13th'):
+            self.assertNotIn(bad, out, msg=f"{bad!r} should have been rewritten")
+
+    def test_convert_natural_dates_disabled_by_default(self):
+        self.create_test_file('journals/2026_04_17.md', '- on [[Oct 7th, 2025]]\n')
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', os.path.join(self.test_dir, 'output'),
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        with open(os.path.join(self.test_dir, 'output', 'journals', '2026_04_17.md'), 'r', encoding='utf-8') as f:
+            out = f.read()
+        self.assertIn('[[Oct 7th, 2025]]', out)
+
+    def test_convert_natural_dates_leaves_non_dates_alone(self):
+        """Wikilinks that look vaguely date-like but aren't parseable must pass through."""
+        body = (
+            '- [[Oct meetings, 2025]]\n'      # not a date
+            '- [[Smoot 5th Floor]]\n'        # looks like ordinal but no year
+            '- [[Q3 2025]]\n'                 # quarter, not a date
+            '- [[Oct 7, 2025]]\n'             # real date without ordinal, should convert
+        )
+        self.create_test_file('journals/2026_04_17.md', body)
+        result = self.run_script([
+            '--src', self.test_dir,
+            '--out', os.path.join(self.test_dir, 'output'),
+            '--convert-natural-dates',
+        ])
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        with open(os.path.join(self.test_dir, 'output', 'journals', '2026_04_17.md'), 'r', encoding='utf-8') as f:
+            out = f.read()
+        self.assertIn('[[Oct meetings, 2025]]', out)
+        self.assertIn('[[Smoot 5th Floor]]', out)
+        self.assertIn('[[Q3 2025]]', out)
+        self.assertIn('[[2025-10-07]]', out)
 
     def test_namespace_to_folders_splits_into_subdirs(self):
         """`knowledge___BullMQ Patterns.md` becomes `pages/knowledge/BullMQ Patterns.md`
