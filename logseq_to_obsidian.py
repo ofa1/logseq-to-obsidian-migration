@@ -133,6 +133,13 @@ def convert_file(src_root,out_root,fp,opts,uuid_to_file,anchor_targets,rename_ma
             code=is_code_fence(lines[i],code)
             if code: continue
             lines[i]=rewrite_filename_links(lines[i],rename_map)
+    # rewrite asset refs ../assets/X -> <configured-dir>/X
+    assets_dir=getattr(opts,"assets_dir",None)
+    if assets_dir and assets_dir!="assets":
+        for i in range(len(lines)):
+            code=is_code_fence(lines[i],code)
+            if code: continue
+            lines[i]=re.sub(r"\.\./assets/",f"{assets_dir}/",lines[i])
     # convert #[[Tag With Spaces]] per --hashtag-pagerefs mode ; [[YYYY_MM_DD]] → [[YYYY-MM-DD]]
     # plus optionally: Logseq's natural-language dates  [[Oct 7th, 2025]] → [[2025-10-07]]
     convert_natural=getattr(opts,"convert_natural_dates",False)
@@ -226,6 +233,56 @@ def build_uuid_index(src_root):
                 uid=re.sub(r"[^\w\-]","",m.group(1))
                 if uid and uid not in idx: idx[uid]=fp
     return idx
+def relocate_assets(work_root,opts):
+    """Move `assets/` into the configured Obsidian attachments dir and rewrite content refs.
+
+    Logseq stores binary attachments under `assets/` at the graph root and references them
+    via `../assets/foo.png` (relative from pages/ or journals/). Obsidian has no fixed
+    convention -- the common choice is `attachments/`. Moving the directory here, and doing
+    the content rewrites in convert_file, keeps everything self-contained.
+
+    Returns the asset dir name that was created, or None if no assets existed.
+    """
+    dest=getattr(opts,"assets_dir",None)
+    if not dest: return None
+    src_assets=os.path.join(work_root,"assets")
+    if not os.path.isdir(src_assets): return None
+    dst_assets=os.path.join(work_root,dest)
+    if opts.dry_run: return dest
+    os.makedirs(dst_assets,exist_ok=True)
+    for fn in os.listdir(src_assets):
+        s=os.path.join(src_assets,fn); d=os.path.join(dst_assets,fn)
+        if os.path.exists(d):
+            print(f"WARN: asset {d} already exists, skipping",file=sys.stderr); continue
+        shutil.move(s,d)
+    # Leave the (possibly empty) `assets/` dir in place so a re-run is a no-op;
+    # it would be harmless in Obsidian anyway.
+    try:
+        if not os.listdir(src_assets): os.rmdir(src_assets)
+    except OSError: pass
+    return dest
+def archive_whiteboards(work_root,opts):
+    """Move `whiteboards/` out of the way.
+
+    Logseq whiteboards are .edn (Clojure data) files that Obsidian cannot render. We move
+    them under `_archive/whiteboards/` so they're preserved for later manual conversion
+    but don't confuse Obsidian's file explorer.
+    """
+    if not getattr(opts,"archive_whiteboards",False): return None
+    src_wb=os.path.join(work_root,"whiteboards")
+    if not os.path.isdir(src_wb): return None
+    dst_wb=os.path.join(work_root,"_archive","whiteboards")
+    if opts.dry_run: return dst_wb
+    os.makedirs(dst_wb,exist_ok=True)
+    for fn in os.listdir(src_wb):
+        s=os.path.join(src_wb,fn); d=os.path.join(dst_wb,fn)
+        if os.path.exists(d):
+            print(f"WARN: whiteboard {d} already exists, skipping",file=sys.stderr); continue
+        shutil.move(s,d)
+    try:
+        if not os.listdir(src_wb): os.rmdir(src_wb)
+    except OSError: pass
+    return dst_wb
 def maybe_copy_tree(src,out):
     if not out: return
     if os.path.abspath(src)==os.path.abspath(out): return
@@ -343,6 +400,8 @@ def main():
     p.add_argument("--namespace-to-folders",action="store_true",help="Split Logseq namespace stems (e.g. knowledge___BullMQ Patterns.md) into real folder hierarchy (knowledge/BullMQ Patterns.md) and rewrite references.")
     p.add_argument("--convert-natural-dates",action="store_true",help="Rewrite Logseq's natural-language date links ([[Oct 7th, 2025]], [[November 21st, 2025]]) to ISO [[YYYY-MM-DD]]. Pairs with --rename-journals so the references resolve in Obsidian.")
     p.add_argument("--hashtag-pagerefs",choices=["slug","wikilink","literal","slug-no-spaces"],default="slug",help="How to convert #[[Page Name]] references. slug (default, legacy): #page-name - lossy, disconnects from the page. wikilink: [[Page Name]] - rewrites to a plain wikilink, preserves page linkage. literal: keep #[[Page Name]] verbatim (Obsidian 1.4+ supports this). slug-no-spaces: #Page-Name keeping capitalization.")
+    p.add_argument("--assets-dir",default=None,help="Move `assets/` to this subdirectory name (e.g. `attachments`) and rewrite `../assets/X` references in content. Leave unset to keep Logseq's `assets/` layout.")
+    p.add_argument("--archive-whiteboards",action="store_true",help="Move `whiteboards/` (Logseq's .edn files) under `_archive/whiteboards/` so Obsidian doesn't try to render them.")
     args=p.parse_args()
     src=os.path.abspath(args.src); out=os.path.abspath(args.out) if args.out else None
     maybe_copy_tree(src,out)
@@ -359,7 +418,11 @@ def main():
             total+=1; changed+=1 if res["changed"] else 0
     file_renames=apply_filename_rewrites(work_root,rename_map,args)
     renames=rename_journals(work_root,args)
+    assets_moved=relocate_assets(work_root,args)
+    wb_archived=archive_whiteboards(work_root,args)
     print(f"Processed {total} files; changed {changed}. Renamed {len(file_renames)} filenames, {len(renames)} journals.")
+    if assets_moved: print(f"Moved assets/ -> {assets_moved}/")
+    if wb_archived: print(f"Archived whiteboards -> {wb_archived}")
     if args.dry_run:
         for s,d in file_renames: print(f"RENAME (decode): {s} -> {d}")
         for s,d in renames: print(f"RENAME (journal): {s} -> {d}")
