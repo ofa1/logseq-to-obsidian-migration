@@ -40,14 +40,23 @@ def dump_frontmatter(meta): return '---\n'+yaml.safe_dump(meta,sort_keys=True,al
 def is_code_fence(line,flag):
     if re.match(r"^\s*```",line): return not flag
     return flag
+_ORDINAL_SUFFIX_RE=re.compile(r"\b([0-9]{1,2})(st|nd|rd|th)\b",flags=re.IGNORECASE)
+def _strip_ordinal(s):
+    """Strip English ordinal suffixes so strptime can parse Logseq's natural dates.
+
+    Logseq's UI writes dates as `Oct 7th, 2025` / `Nov 21st, 2025`. datetime.strptime
+    has no format spec that matches the suffix, so we drop it (`Oct 7, 2025`).
+    """
+    return _ORDINAL_SUFFIX_RE.sub(r"\1",s)
 def to_iso_date(s):
     s=s.strip()
     m=re.match(r"\[\[([0-9]{4})[_\-]([0-9]{2})[_\-]([0-9]{2})\]\]",s);
     if m: return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
     m=re.match(r"([0-9]{4})[_\-]([0-9]{2})[_\-]([0-9]{2})",s)
     if m: return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    candidate=_strip_ordinal(s)
     for fmt in ["%Y-%m-%d","%Y_%m_%d","%b %d, %Y","%B %d, %Y","%d %b %Y","%d %B %Y"]:
-        try: return datetime.strptime(s,fmt).strftime("%Y-%m-%d")
+        try: return datetime.strptime(candidate,fmt).strftime("%Y-%m-%d")
         except: pass
     return None
 def split_list_tags(v):
@@ -125,12 +134,20 @@ def convert_file(src_root,out_root,fp,opts,uuid_to_file,anchor_targets,rename_ma
             if code: continue
             lines[i]=rewrite_filename_links(lines[i],rename_map)
     # convert #[[Tag With Spaces]] → #tag-with-spaces ; [[YYYY_MM_DD]] → [[YYYY-MM-DD]]
+    # plus optionally: Logseq's natural-language dates  [[Oct 7th, 2025]] → [[2025-10-07]]
+    convert_natural=getattr(opts,"convert_natural_dates",False)
+    def repl_natural(m):
+        inner=m.group(1)
+        iso=to_iso_date(inner)
+        return f"[[{iso}]]" if iso else m.group(0)
     for i in range(len(lines)):
         code=is_code_fence(lines[i],code)
         if code: continue
         def repl_tag(m): return "#"+slug(m.group(1))
         lines[i]=re.sub(r"#\[\[([^\]]+)\]\]",repl_tag,lines[i])
         lines[i]=re.sub(r"\[\[([0-9]{4})_([0-9]{2})_([0-9]{2})\]\]",r"[[\1-\2-\3]]",lines[i])
+        if convert_natural:
+            lines[i]=re.sub(r"\[\[([A-Za-z]+ [0-9]{1,2}(?:st|nd|rd|th)?, [0-9]{4})\]\]",repl_natural,lines[i])
     # rewrite ((uuid)) → [[path#^uuid]]
     def replace_block_refs(line):
         def repl(m):
@@ -314,6 +331,7 @@ def main():
     p.add_argument("--strip-properties",action="store_true")
     p.add_argument("--decode-filenames",action="store_true",help="URL-decode Logseq filename stems (e.g. 1%%3A1 with Kris.md -> 1-1 with Kris.md) and rewrite [[...]] / #[[...]] references accordingly.")
     p.add_argument("--namespace-to-folders",action="store_true",help="Split Logseq namespace stems (e.g. knowledge___BullMQ Patterns.md) into real folder hierarchy (knowledge/BullMQ Patterns.md) and rewrite references.")
+    p.add_argument("--convert-natural-dates",action="store_true",help="Rewrite Logseq's natural-language date links ([[Oct 7th, 2025]], [[November 21st, 2025]]) to ISO [[YYYY-MM-DD]]. Pairs with --rename-journals so the references resolve in Obsidian.")
     args=p.parse_args()
     src=os.path.abspath(args.src); out=os.path.abspath(args.out) if args.out else None
     maybe_copy_tree(src,out)
